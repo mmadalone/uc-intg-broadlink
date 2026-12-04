@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## Unreleased
+## v1.3.0-madalone.7 - 2026-12-04
 
 Temperature and humidity from the Broadlink's sensor cable, IR learning that no longer holds up other buttons, and malformed commands answered instead of failing (BL-12, BL-10). Taken from upstream v1.4.0's ideas, kept on this fork's Broadlink library and its wake/reconnect fixes. Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).
 
@@ -31,7 +31,7 @@ Temperature and humidity from the Broadlink's sensor cable, IR learning that no 
 - **Learning works only from the remote entity's "Send command".** A button set up with "Command sequence" sends stored codes only, so `LEARN:…` there gets "bad request".
 - **If Update finds no sensors although the cable is fitted,** unplug the Broadlink, plug it back in, then run Update again. An RM4 mini whose cable worked in Broadlink's app answered 0 until it was restarted. Home Assistant and the upstream integration send the same request, so they would read the same 0 and show no sensor.
 
-### Tested on a Remote 3 so far
+### Tested before release
 - **Test build madalone.7 (firmware 2.13.1), 2026-12-04:** Update found both sensors (after the RM4 mini was restarted, see above), and the Remote received 22.6 °C and 56.9 %. `LEARN:IR` answered at once and learned a code; a button pressed during a session got the error at once and nothing was sent; a session with nothing to learn ended with "Timeout" after 30 seconds; the learned code was sent and the device reacted.
 
 ---
