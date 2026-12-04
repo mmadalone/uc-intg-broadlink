@@ -32,6 +32,11 @@ class BroadlinkConfig:
     # no such field and loads with the default; an older driver ignores it.
     wake_wait_sec: float = 4.0
     """How long after the Remote wakes a press may wait for the Remote's Wi-Fi (0-6 s)."""
+    # BL-12: upstream v1.4.0's field (same name and default), so configurations move
+    # between the two. Older configurations load with none: no sensors until an Add or
+    # Update reads the cable.
+    supported_measurements: list[str] = field(default_factory=list)
+    """Sensor measurements found by setup ("temperature", "humidity")."""
 
 
 class BroadlinkConfigManager(BaseConfigManager[BroadlinkConfig]):

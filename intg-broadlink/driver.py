@@ -16,6 +16,7 @@ from ir_emitter import BroadlinkIREmitter
 from media_player import BroadlinkMediaPlayer
 from remote import BroadlinkRemote
 from rm import Broadlink
+from sensor import create_sensor_entities
 from setup import BroadlinkSetupFlow
 from ucapi_framework import get_config_path
 
@@ -38,6 +39,7 @@ async def main():
     # BL-8: the IR emitter's conversion retries (INFO) would otherwise stay below the
     # root logger's WARNING and never reach the Remote's log.
     logging.getLogger("ir_emitter").setLevel(level)
+    logging.getLogger("sensor").setLevel(level)
 
     driver = BroadlinkDriver(
         device_class=Broadlink,
@@ -45,6 +47,7 @@ async def main():
             BroadlinkMediaPlayer,
             BroadlinkRemote,
             BroadlinkIREmitter,
+            create_sensor_entities,  # BL-12: one per measurement setup found
         ],
         driver_id="broadlink_driver",
         require_connection_before_registry=True,

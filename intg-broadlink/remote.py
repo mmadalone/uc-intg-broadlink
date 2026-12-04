@@ -107,13 +107,23 @@ class BroadlinkRemote(RemoteEntity):
             if isinstance(command_or_status, StatusCodes):
                 return command_or_status
 
-            action = command_or_status.split(":")[0]
+            parts = command_or_status.split(":")
+            action = parts[0]
             predefined_code = command_or_status
+            # BL-12: while a learning session runs, sends are refused at once (409);
+            # LEARN answers 409 itself, and REMOVE only changes the saved codes.
+            if action.upper() not in ("LEARN", "REMOVE", "DELETE") and (
+                self._device.learning_active
+            ):
+                return StatusCodes.CONFLICT
             # BL-4: learning and removal run once and report their own result;
-            # sends stop at the first failure and report it.
+            # sends stop at the first failure and report it. BL-10: an action without
+            # its arguments is refused (400) instead of raising.
             match action.upper():
                 case "LEARN":
-                    mode = command_or_status.split(":")[1]
+                    if len(parts) < 2:
+                        return StatusCodes.BAD_REQUEST
+                    mode = parts[1]
                     match mode.upper():
                         case "IR":
                             return await self._device.learn_ir_command(
@@ -125,10 +135,14 @@ class BroadlinkRemote(RemoteEntity):
                             )
                     return StatusCodes.BAD_REQUEST
                 case "REMOVE" | "DELETE":
+                    if len(parts) < 2:
+                        return StatusCodes.BAD_REQUEST
                     return await self._device.remove_command(
                         command_or_status.split(":", 1)[1]
                     )
                 case "SEND":
+                    if len(parts) < 2:
+                        return StatusCodes.BAD_REQUEST
                     predefined_code = command_or_status.split(":", 1)[1]
             for _ in range(0, repeat):
                 result = await self._device.send_command(
@@ -139,6 +153,8 @@ class BroadlinkRemote(RemoteEntity):
             return StatusCodes.OK
 
         if cmd_id == Commands.SEND_CMD_SEQUENCE:
+            if self._device.learning_active:  # BL-12
+                return StatusCodes.CONFLICT
             success = True
             for command in params.get("sequence", []):
                 for _ in range(0, repeat):
@@ -151,6 +167,8 @@ class BroadlinkRemote(RemoteEntity):
                         res = await self._device.send_command(
                             predefined_code=command_or_status
                         )
+                        if res == StatusCodes.CONFLICT:
+                            return res  # BL-12: not turned into 400
                         if res != StatusCodes.OK:
                             success = False
             if success:

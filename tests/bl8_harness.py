@@ -21,6 +21,11 @@ the Remote's address fails like a Remote whose Wi-Fi is down):
     docker run --rm --network none -v "$PWD":/w -w /w <image> python tests/bl8_harness.py <path> [label]
 (<path>: the intg-broadlink folder to test.)
 The path lets the same scenarios run against the code before BL-8 (``git archive``).
+BL-12: with BL12_SENSORS=1 in the environment the Broadlink is saved with both sensor
+measurements, answers check_sensors like its other calls, and rm's sensor poll runs as
+often as it allows (first read 0.5 s after the wake window, 0.1 s after a connect outside
+one, then every 0.3 s; the 10 s
+quiet time after a press is kept), so a read that could hold a press behind it happens.
 BL-9 changed the time limits: a press waits only within the wake window (4 s by
 default), so W2's slow wakes now succeed and a hanging conversion ends with the
 window; the expectations follow the code under test.
@@ -37,6 +42,7 @@ import gc
 import inspect
 import json
 import logging
+import os
 import sys
 import time
 
@@ -77,6 +83,7 @@ class Net:
         self.up_at = up_at  # seconds after t0; None: never
         self.silent = silent
         self.sent: list[bytes] = []
+        self.sensor_reads = 0  # BL-12
         self.converts = 0
         self.convert_mode = "ok"
         self.remote_url = REMOTE_URL  # what the Remote's API is reached at
@@ -127,6 +134,15 @@ class FakeBroadlinkDevice:
         if NET.silent:
             self._wait_silent()
         NET.sent.append(data)
+
+    def check_sensors(self):
+        """Read the sensor cable (BL-12), or fail like python-broadlink."""
+        if not NET.up():
+            raise _unreachable()
+        if NET.silent:
+            self._wait_silent()
+        NET.sensor_reads += 1
+        return {"temperature": 21.5, "humidity": 40.0}
 
 
 def fake_hello(ip_address, timeout=10, **_kwargs):
@@ -227,6 +243,12 @@ broadlink.xdiscover = fake_xdiscover
 ir_emitter.Remote = FakeRemote
 
 
+SENSORS = bool(os.environ.get("BL12_SENSORS"))  # BL-12: see the module docstring
+if SENSORS:
+    rm.SENSOR_FIRST_DELAY, rm.SENSOR_POLL_INTERVAL = 0.1, 0.3
+    rm.SENSOR_RETRY_INTERVAL = 0.3
+
+
 def make(api_key: str | None = "key", remote_address: str = REMOTE_URL) -> tuple:
     """Create the device and the IR emitter under test."""
     config = BroadlinkConfig(
@@ -237,6 +259,8 @@ def make(api_key: str | None = "key", remote_address: str = REMOTE_URL) -> tuple
         remote_address=remote_address if api_key else None,
         remote_api_key=api_key,
     )
+    if SENSORS:
+        config.supported_measurements = ["humidity", "temperature"]
     device = rm.Broadlink(config, asyncio.get_running_loop(), driver=FakeDriver())
     emitter = ir_emitter.BroadlinkIREmitter(config, device)
     emitter._api = (

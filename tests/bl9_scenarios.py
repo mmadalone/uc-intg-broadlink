@@ -138,6 +138,12 @@ run refuses to start with a route). One command, in the bl8-harness image
     docker run --rm --network none -v "$PWD":/w:ro -w /w bl8-harness
         python tests/bl9_scenarios.py intg-broadlink <label> [options]
 (Git Bash on Windows: prefix MSYS_NO_PATHCONV=1 and mount "$(pwd -W)".)
+BL-12: with BL12_SENSORS=1 in the environment the Broadlink is saved with both sensor
+measurements, answers check_sensors like its other calls, and rm's sensor poll runs as
+often as it allows (first read 0.5 s after the wake window, 0.1 s after a connect outside
+one, then every 0.3 s; the 10 s
+quiet time after a press is kept), so a read that could hold a press behind it happens.
+
 Options: --quick (a representative 50 runs), --only IDS (comma list of ids or id
 prefixes, so W2 picks W2W too; an item with a space picks the runs whose "ID variant"
 starts with it), --jobs N (parallel runs, default 8), --json FILE (results),
@@ -1933,6 +1939,12 @@ class FakeBroadlinkDevice:
             raise _timeout_error(self.timeout)
         return 52
 
+    def check_sensors(self):
+        """Read the sensor cable (BL-12), timed like the library's other calls."""
+        if not _exchange(self.timeout, AUTH_LATENCY, "sensors", dev=self.label):
+            raise _timeout_error(self.timeout)
+        return {"temperature": 21.5, "humidity": 40.0}
+
     def ping(self):
         """Ping the device (fails while the network is down)."""
         if not NET.up():
@@ -2581,6 +2593,8 @@ def child(src: str, spec: dict) -> dict:
         # BL-9: the run's settings, stored in the device configuration as the setup
         # does
         device.update(spec.get("settings") or {})
+        if os.environ.get("BL12_SENSORS"):  # BL-12: see the module docstring
+            device["supported_measurements"] = ["humidity", "temperature"]
         devices.append(device)
     with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
         json.dump(devices, f)
@@ -2616,6 +2630,12 @@ def child(src: str, spec: dict) -> dict:
             "setup_ok": False,
         }
     import driver as driver_module  # the tree's own driver.py
+
+    if os.environ.get("BL12_SENSORS"):  # BL-12: poll as often as rm allows
+        import rm  # pylint: disable=import-outside-toplevel
+
+        rm.SENSOR_FIRST_DELAY, rm.SENSOR_POLL_INTERVAL = 0.1, 0.3
+        rm.SENSOR_RETRY_INTERVAL = 0.3
 
     names = _code_names(spec["api_key"])
 

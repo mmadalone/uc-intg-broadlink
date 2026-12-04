@@ -11,7 +11,7 @@ import time
 from asyncio import AbstractEventLoop
 from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import broadlink
@@ -30,10 +30,39 @@ from ucapi_framework import (
 from ucapi_framework.device import ExternalClientDevice
 
 from config_manager import BroadlinkConfig, BroadlinkConfigManager
+from measurements import (
+    GLITCH_TEMPERATURE,
+    MEASUREMENT_LIMITS,
+    read_quickly,
+    valid_measurements,
+)
 
 _LOG = logging.getLogger(__name__)
 
 LEARNING_TIMEOUT = timedelta(seconds=30)
+# BL-12: how often a learning session asks the device for the code (as before).
+LEARNING_POLL_IR = 1.0
+LEARNING_POLL_RF = 2.0
+# BL-12: how long an RF session waits for the sweep to be cancelled when it ends.
+RF_CANCEL_TIMEOUT = 2.0
+# The pauses around the RF sweep (as before: 2 s).
+RF_SETTLE_DELAY = 2.0
+# BL-12: sensor readings (the RM4's temperature/humidity cable). Every 5 minutes while
+# the remote is awake (upstream's interval; Home Assistant polls RM devices every
+# minute), 30 s after a skipped or failed read, and the first one once the wake window
+# has ended (or this long after a connect outside one): never while a press may be
+# waiting for the remote's Wi-Fi.
+SENSOR_POLL_INTERVAL = 300.0
+SENSOR_RETRY_INTERVAL = 30.0
+SENSOR_FIRST_DELAY = 5.0
+# A read gets one try of this long (no resend), so a press queued behind it waits at
+# most about this long.
+SENSOR_READ_TIMEOUT = 1.0
+# No read within this long of a press, so a burst of presses isn't interrupted.
+SENSOR_PRESS_QUIET = 10.0
+# Unanswered reads in a row after which reading stops (and the sensors show
+# unavailable) until the Broadlink reconnects: one lost reply changes nothing.
+SENSOR_TIMEOUTS_TO_STOP = 2
 # BL-2: python-broadlink waits up to 10 s per request by default, resending every 1 s.
 # A shorter timeout keeps an unreachable device from stalling commands for that long.
 # BL-7 keeps 4 s (Home Assistant uses 5). An unanswered send is resent after a
@@ -115,6 +144,8 @@ class BroadlinkDeviceState:
     media_title: str = ""
     media_artist: str = ""
     source_list: list[str] = field(default_factory=list)
+    # BL-12: the last good sensor readings, kept across standby and reconnects.
+    measurements: dict[str, float] = field(default_factory=dict)
 
 
 class Broadlink(ExternalClientDevice):
@@ -156,6 +187,16 @@ class Broadlink(ExternalClientDevice):
         self._window_open = True
         # BL-9: when the last send started (loop time, stamped in the worker thread).
         self._send_started: float | None = None
+        # BL-12: the learning session (its own task, so presses aren't held behind it),
+        # True while a LEARN command is starting one, the sensor poll, and when the
+        # last press was handled (loop time).
+        self._learning: asyncio.Task | None = None
+        self._learning_starting = False
+        self._learning_label: tuple[str, str] = ("", "")  # (device, command)
+        self._sensor_task: asyncio.Task | None = None
+        self._last_press_at: float | None = None
+        self._sensor_timeouts = 0  # unanswered sensor reads in a row
+        self._sensor_failures = 0  # failed sensor reads in a row, of any kind
         _LOG.info(
             "[%s] Wait for the remote's Wi-Fi: up to %.1fs after a wake",
             self.log_id,
@@ -288,8 +329,12 @@ class Broadlink(ExternalClientDevice):
         command sent while the remote sleeps) is outside every window, even within the
         wake wait of the last wake: a wake forced back to sleep at once must not lend
         its window to the next one, whose exit_standby would then start a second.
+
+        BL-12: also ends a learning session (the remote can't show its prompts asleep)
+        and the sensor poll; called inline by ucapi's router, so it only cancels.
         """
         self._window_open = False
+        self.stop_background_tasks()
 
     def _wake_wait(self) -> float:
         """Return the wake wait setting in seconds (BL-9)."""
@@ -327,6 +372,8 @@ class Broadlink(ExternalClientDevice):
     def _note_unanswered(self) -> None:
         """Record that the device did not answer while the network was usable (BL-7)."""
         self._unanswered_at = asyncio.get_running_loop().time()
+        if self._state.measurements:
+            self.push_update()  # BL-12: its sensors show unavailable
 
     def _keep_reconnecting(self) -> None:
         """Ask the driver to keep reconnecting in the background (BL-7).
@@ -428,9 +475,36 @@ class Broadlink(ExternalClientDevice):
 
         Calls are serialized per device: python-broadlink's own lock never engages
         (``with self.lock and socket...`` only enters the socket).
+
+        BL-12: the lock is held until the worker thread returns, also when the caller is
+        cancelled (a learning session at standby, say): a thread can't be stopped, and
+        releasing the lock at the cancel let the next call run on the same client while
+        the first one was still in progress. The caller sees the cancellation at once.
+        """
+        await self._io_lock.acquire()
+        try:
+            call = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+        except BaseException:
+            self._io_lock.release()
+            raise
+        call.add_done_callback(self._io_done)
+        return await asyncio.shield(call)
+
+    async def _run_io_detached(self, func, *args, **kwargs):
+        """Run a blocking call that makes its own socket (hello, discovery) (BL-12).
+
+        These don't touch the device's client, so a cancelled caller frees the lock at
+        once, as before BL-12: a connect attempt cut short by standby must not hold the
+        press after the next wake behind its stale thread (up to DISCOVERY_TIMEOUT).
         """
         async with self._io_lock:
             return await asyncio.to_thread(func, *args, **kwargs)
+
+    def _io_done(self, call: asyncio.Future) -> None:
+        """Release the I/O lock once the worker thread has returned (BL-12)."""
+        self._io_lock.release()
+        if not call.cancelled():
+            call.exception()  # retrieved, so a cancelled caller's error isn't reported
 
     def _discover_by_mac(self) -> broadlink.Device | None:
         """Find this device on the network by MAC (blocking; run via _run_io)."""
@@ -450,7 +524,7 @@ class Broadlink(ExternalClientDevice):
         hello_timeout = self._hello_only or DISCOVERY_TIMEOUT
         # Try connecting to stored IP address first
         try:
-            device = await self._run_io(
+            device = await self._run_io_detached(
                 broadlink.hello,
                 ip_address=self._device_config.address,
                 timeout=hello_timeout,
@@ -472,7 +546,7 @@ class Broadlink(ExternalClientDevice):
             )
 
         # Fallback: try to discover device by MAC using xdiscover to exit early
-        device = await self._run_io(self._discover_by_mac)
+        device = await self._run_io_detached(self._discover_by_mac)
         if device is not None:
             _LOG.debug(
                 "[%s] Found device with matching MAC: %s",
@@ -537,17 +611,153 @@ class Broadlink(ExternalClientDevice):
 
         self._state.state = PowerState.ON
         self._unanswered_at = None  # BL-7
+        self._sensor_timeouts = self._sensor_failures = 0  # BL-12
         _LOG.debug("[%s] Device authenticated and ready", self.log_id)
         self.reload_sources()
         self.push_update()
+        self._start_sensor_poll()  # BL-12: only scheduled; no read inside the connect
 
     async def disconnect_client(self) -> None:
         """Disconnect from the Broadlink device."""
         _LOG.debug("[%s] Disconnecting from Broadlink device", self.log_id)
+        self.stop_background_tasks()  # BL-12
         self._state.state = PowerState.OFF
         self.push_update()
         # Broadlink doesn't have an explicit disconnect method
         # The client object will be cleaned up by the parent class
+
+    # -- BL-12: sensor readings (the temperature/humidity cable) --------------------
+
+    @property
+    def supported_measurements(self) -> list[str]:
+        """Return the measurements setup found on this device (BL-12)."""
+        saved = getattr(self._device_config, "supported_measurements", None) or []
+        return sorted(name for name in saved if name in MEASUREMENT_LIMITS)
+
+    def sensor_value(self, name: str) -> float | None:
+        """Return the last reading of ``name``, or None to show it unavailable (BL-12).
+
+        Readings are kept across standby, reconnects and a failed read; the sensor shows
+        unavailable only before its first reading and while the device does not answer
+        (BL-7's record, cleared at standby and wake).
+        """
+        if (
+            self._unanswered_at is not None
+            or self._sensor_failures >= SENSOR_TIMEOUTS_TO_STOP
+        ):
+            return None
+        return self._state.measurements.get(name)
+
+    def _start_sensor_poll(self) -> None:
+        """Start reading the sensors in the background, unless already running."""
+        if not self.supported_measurements:
+            return
+        if self._sensor_task is not None and not self._sensor_task.done():
+            return
+        self._sensor_task = self._loop.create_task(
+            self._poll_sensors(), name=f"broadlink-sensors[{self.log_id}]"
+        )
+
+    def stop_background_tasks(self) -> None:
+        """Stop the sensor poll and a learning session (BL-12).
+
+        Called on disconnect (standby, a failed send, removal) and by the driver when it
+        removes the device. A learning session's I/O call finishes in its thread first
+        (see _run_io).
+        """
+        if self._sensor_task is not None:
+            self._sensor_task.cancel()
+            self._sensor_task = None
+        learning = self._learning
+        if learning is not None and not learning.done() and not learning.cancelling():
+            learning.cancel()  # once: a second cancel could cut an RF session's cleanup
+            # Said here as well: a session cancelled before its task first ran never
+            # reaches its own handler.
+            self.emit(*self._learning_label, "Cancelled")
+
+    def _first_read_delay(self) -> float:
+        """Return how long to wait before the first read: after the wake window."""
+        deadline = self.command_deadline()
+        if deadline is not None:
+            return deadline - self._loop.time() + COMMAND_RECONNECT_INTERVAL
+        return SENSOR_FIRST_DELAY
+
+    def _may_read_sensors(self) -> bool:
+        """Return whether a sensor read may run now, without delaying a press."""
+        if not (self.is_connected and self._client):
+            return False
+        if not self._window_open:  # the remote is in standby
+            return False
+        if self._unanswered_at is not None:  # not answering: leave it to the retries
+            return False
+        if self._sensor_timeouts >= SENSOR_TIMEOUTS_TO_STOP:
+            return False
+        if self.command_deadline() is not None:  # a press may wait for the Wi-Fi
+            return False
+        if self.learning_active:
+            return False
+        last = self._last_press_at
+        return last is None or self._loop.time() - last >= SENSOR_PRESS_QUIET
+
+    def _note_sensor_failure(self) -> None:
+        """Count a failed read; from the second in a row the sensors show unavailable."""
+        self._sensor_failures += 1
+        if self._sensor_failures == SENSOR_TIMEOUTS_TO_STOP:
+            self.push_update()
+
+    async def _poll_sensors(self) -> None:
+        """Read the sensors now and then while connected; never reconnect."""
+        delay = self._first_read_delay()
+        while True:
+            await asyncio.sleep(delay)
+            read = self._may_read_sensors() and await self.read_sensors()
+            delay = SENSOR_POLL_INTERVAL if read else SENSOR_RETRY_INTERVAL
+
+    async def read_sensors(self) -> bool:
+        """Read the sensors once (one try of SENSOR_READ_TIMEOUT); True if it worked."""
+        client = self._client
+        supported = self.supported_measurements
+        if client is None or not supported or not callable(
+            getattr(client, "check_sensors", None)
+        ):
+            return False
+        try:
+            readings = await self._run_io(read_quickly, client, SENSOR_READ_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except NetworkTimeoutError as err:
+            # One lost reply changes nothing; after a second unanswered read in a row the
+            # Broadlink is taken as gone (unplugged, say): no read holds a press behind it
+            # again until it reconnects or a press reaches it (send_command).
+            self._sensor_timeouts += 1
+            _LOG.info(
+                "[%s] Sensor read unanswered (%d in a row): %s",
+                self.log_id,
+                self._sensor_timeouts,
+                err,
+            )
+            self._note_sensor_failure()
+            return False
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOG.info("[%s] Sensor read failed: %s", self.log_id, err)
+            self._note_sensor_failure()
+            return False
+        values = valid_measurements(readings)
+        kept = {}
+        for name in supported:
+            value = values.get(name)
+            if value is None:
+                continue
+            if name == "temperature" and value == GLITCH_TEMPERATURE:
+                _LOG.debug("[%s] Ignored a %.1f °C reading", self.log_id, value)
+                continue
+            kept[name] = value
+        self._sensor_timeouts = self._sensor_failures = 0
+        if not kept:
+            return False
+        self._state.measurements.update(kept)
+        self.push_update()
+        return True
 
     def check_client_connected(self) -> bool:
         """Check if the Broadlink client is connected."""
@@ -628,10 +838,47 @@ class Broadlink(ExternalClientDevice):
         started = self._send_started
         return started if started is not None else asyncio.get_running_loop().time()
 
+    @property
+    def learning_active(self) -> bool:
+        """Return whether a learning session is starting or running (BL-12)."""
+        return self._learning_starting or (
+            self._learning is not None and not self._learning.done()
+        )
+
     async def send_command(
         self, predefined_code: str | None = None, code: str | bytes | None = None
     ) -> StatusCodes:
-        """Send a command to the Broadlink."""
+        """Send a command to the Broadlink.
+
+        BL-12: refused at once (409) while a learning session runs: any send ends an
+        open learning session on the device, and a press must not wait behind it.
+        BL-10: a stored command is ``<device>:<command>``; anything else is refused (400)
+        instead of raising. The time of the press is noted for the sensor poll.
+        """
+        if self.learning_active:
+            _LOG.info("[%s] Command refused: a learning session is running", self.log_id)
+            return StatusCodes.CONFLICT
+        try:
+            result = await self._send_command(predefined_code, code)
+        finally:
+            self._last_press_at = self._loop.time()
+        if result == StatusCodes.OK and self._sensor_timeouts:
+            # The Broadlink answers again: sensor reads may resume (BL-12).
+            self._sensor_timeouts = 0
+        return result
+
+    async def _send_command(
+        self, predefined_code: str | None, code: str | bytes | None
+    ) -> StatusCodes:
+        """Send a command to the Broadlink (see send_command)."""
+        if predefined_code:
+            parts = predefined_code.split(":")
+            if len(parts) != 2:
+                _LOG.warning(
+                    "[%s] Not a <device>:<command> code: %r", self.log_id, predefined_code
+                )
+                return StatusCodes.BAD_REQUEST
+
         if not await self.ensure_connected_for_command():
             return StatusCodes.SERVICE_UNAVAILABLE
 
@@ -747,160 +994,182 @@ class Broadlink(ExternalClientDevice):
         return StatusCodes.BAD_REQUEST
 
     async def learn_ir_command(self, input: str) -> StatusCodes:
-        """Learn a command."""
-        _, mode, device, command = input.split(":")
-        self.emit(device, command, "Press the button on the remote...")
+        """Start learning an IR code: ``LEARN:IR:<device>:<command>`` (BL-12).
 
-        if not self._client:
+        Answers at once: OK when the session has started, 400 for a malformed input,
+        409 while a session runs, 503 when the device is not connected (no reconnect,
+        as before). The session runs as its own task (ucapi handles one request at a
+        time, so a 30 s session inside this command held every press behind it, and
+        those went out late); its result shows on the media player.
+        """
+        parts = input.split(":")
+        if len(parts) != 4 or not all(part.strip() for part in parts):
+            _LOG.warning("[%s] Not a LEARN:IR:<device>:<command>: %r", self.log_id, input)
+            return StatusCodes.BAD_REQUEST
+        _, _, device, command = parts
+        if self.learning_active:
+            return StatusCodes.CONFLICT
+        client = self._client
+        if not (self.is_connected and client):
             return StatusCodes.SERVICE_UNAVAILABLE
-
+        self.emit(device, command, "Press the button on the remote...")
+        self._learning_starting = True
         try:
-            await self._run_io(self._client.enter_learning)  # type: ignore[attr-defined]
+            await self._run_io(client.enter_learning)  # type: ignore[attr-defined]
         except (BroadlinkException, OSError) as err:
             _LOG.error("[%s] Error learning command %s: %s", self.log_id, input, err)
+            self.emit(device, command, "Error")
             return StatusCodes.SERVER_ERROR
-
-        try:
-            start_time = datetime.now(tz=UTC)
-            while (datetime.now(tz=UTC) - start_time) < LEARNING_TIMEOUT:
-                await asyncio.sleep(1)
-                try:
-                    code = await self._run_io(self._client.check_data)  # type: ignore[attr-defined]
-                    if not code:
-                        continue
-                except (ReadError, StorageError):
-                    continue
-                b64_code = b64encode(code).decode("utf8")
-                status = self._config_manager.append_code(
-                    self.identifier,
-                    device.lower(),
-                    command.lower(),
-                    b64_code,
-                )
-
-                self.reload_sources()
-                self.emit(device, command, status, include_source_list=True)
-                return StatusCodes.OK
-
-            self.emit(device, command, "Timeout", include_source_list=True)
-            return StatusCodes.TIMEOUT
-
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOG.error("[%s] Error learning command %s: %s", self.log_id, input, err)
-            return StatusCodes.SERVER_ERROR
+        finally:
+            self._learning_starting = False
+        self._learning_label = (device, command)
+        self._learning = self._loop.create_task(
+            self._learning_session(client, device, command, LEARNING_POLL_IR),
+            name=f"broadlink-learn-ir[{self.log_id}]",
+        )
+        return StatusCodes.OK
 
     async def learn_rf_command(self, input: str) -> StatusCodes:
-        """Learn a radiofrequency command."""
-        frequency = None
-        status = "Learned"
-        count = input.count(":")
-        if count == 3:
-            _, _, device, command = input.split(":")
-        elif count == 4:
-            _, _, device, command, frequency = input.split(":")
-        else:
-            _LOG.error(
-                "[%s] Invalid input format for learning RF command: %s",
-                self.log_id,
-                input,
+        """Start learning an RF code: ``LEARN:RF:<device>:<command>[:<MHz>]`` (BL-12).
+
+        Answers at once, like learn_ir_command; the frequency sweep (when no frequency
+        is given) and the capture run in the session task. 400 also when the device has
+        no RF (an RM4 mini).
+        """
+        parts = input.split(":")
+        if len(parts) not in (4, 5) or not all(part.strip() for part in parts):
+            _LOG.warning(
+                "[%s] Not a LEARN:RF:<device>:<command>[:<MHz>]: %r", self.log_id, input
             )
             return StatusCodes.BAD_REQUEST
-
-        if not self._client:
+        _, _, device, command = parts[:4]
+        frequency = None
+        if len(parts) == 5:
+            try:
+                frequency = float(parts[4])
+            except ValueError:
+                return StatusCodes.BAD_REQUEST
+            if not (math.isfinite(frequency) and frequency > 0):
+                return StatusCodes.BAD_REQUEST
+        if self.learning_active:
+            return StatusCodes.CONFLICT
+        client = self._client
+        if not (self.is_connected and client):
             return StatusCodes.SERVICE_UNAVAILABLE
+        if not callable(getattr(client, "find_rf_packet", None)):
+            _LOG.warning("[%s] This device has no RF", self.log_id)
+            return StatusCodes.BAD_REQUEST
+        self._learning_label = (device, command)
+        self._learning = self._loop.create_task(
+            self._rf_session(client, device, command, frequency),
+            name=f"broadlink-learn-rf[{self.log_id}]",
+        )
+        return StatusCodes.OK
 
-        if not frequency:
-            self.emit(device, command, "Hold the button on the remote...")
-            await asyncio.sleep(2)
-
-            try:
-                await self._run_io(self._client.sweep_frequency)  # type: ignore[attr-defined]
-
-            except (BroadlinkException, OSError) as err:
-                _LOG.debug("Failed to sweep frequency: %s", err)
-                return StatusCodes.SERVER_ERROR
-
-            try:
-                start_time = datetime.now(tz=UTC)
-                while (datetime.now(tz=UTC) - start_time) < LEARNING_TIMEOUT:
-                    await asyncio.sleep(2)
-                    is_found, frequency = await self._run_io(
-                        self._client.check_frequency  # type: ignore[attr-defined]
-                    )
-                    if is_found:
-                        _LOG.debug("Radio frequency detected: %s MHz", frequency)
-                        self.emit(device, command, f"Found frequency: {frequency} MHz")
-                        await self._run_io(self._client.cancel_sweep_frequency)  # type: ignore[attr-defined]
-                        break
-                    else:
-                        _LOG.debug("Detecting: %s MHz", frequency)
-                        self.emit(
-                            device, command, f"Detecting frequency: {frequency} MHz"
-                        )
-                else:
-                    await self._run_io(self._client.cancel_sweep_frequency)  # type: ignore[attr-defined]
-                    self.emit(device, command, "Failed to find frequency")
-                    return StatusCodes.TIMEOUT
-
-            except (BroadlinkException, OSError) as err:
-                _LOG.debug("Failed to check frequency: %s", err)
-                return StatusCodes.SERVER_ERROR
-
-            await asyncio.sleep(2)
-
-        self.emit(device, command, f"Single press the button: ({frequency} MHz)")
-
+    async def _rf_session(
+        self, client: Any, device: str, command: str, frequency: float | None
+    ) -> None:
+        """Find the RF frequency if needed, then capture one RF code (BL-12)."""
+        sweeping = False
         try:
-            await self._run_io(
-                self._client.find_rf_packet,  # type: ignore[attr-defined]
-                frequency=float(frequency),
-            )
-
-        except (BroadlinkException, OSError) as err:
-            _LOG.debug("Failed to enter learning mode: %s", err)
-            return StatusCodes.SERVER_ERROR
-
-        try:
-            start_time = datetime.now(tz=UTC)
-            while (datetime.now(tz=UTC) - start_time) < LEARNING_TIMEOUT:
-                await asyncio.sleep(2)
+            if frequency is None:
+                self.emit(device, command, "Hold the button on the remote...")
+                await asyncio.sleep(RF_SETTLE_DELAY)
+                await self._run_io(client.sweep_frequency)
+                sweeping = True
+                async with asyncio.timeout(LEARNING_TIMEOUT.total_seconds()):
+                    while True:
+                        await asyncio.sleep(LEARNING_POLL_RF)
+                        if not self._session_alive(client):
+                            self.emit(device, command, "Cancelled")
+                            return
+                        found, frequency = await self._run_io(client.check_frequency)
+                        if found:
+                            _LOG.debug("Radio frequency detected: %s MHz", frequency)
+                            self.emit(device, command, f"Found frequency: {frequency} MHz")
+                            await self._run_io(client.cancel_sweep_frequency)
+                            sweeping = False
+                            break
+                        self.emit(device, command, f"Detecting frequency: {frequency} MHz")
+                await asyncio.sleep(RF_SETTLE_DELAY)
+            self.emit(device, command, f"Single press the button: ({frequency} MHz)")
+            await self._run_io(client.find_rf_packet, frequency=float(frequency))
+            await self._capture_code(client, device, command, LEARNING_POLL_RF)
+        except TimeoutError:
+            self.emit(device, command, "Timeout", include_source_list=True)
+        except asyncio.CancelledError:
+            self.emit(device, command, "Cancelled")
+            raise
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOG.error("[%s] Error learning RF %s:%s: %s", self.log_id, device, command, err)
+            self.emit(device, command, "Error")
+        finally:
+            if sweeping:
                 try:
-                    code = await self._run_io(self._client.check_data)  # type: ignore[attr-defined]
-                except (ReadError, StorageError) as err:
-                    _LOG.debug("No RF code received yet, retrying: %s", err)
-                    self.emit(
-                        device,
-                        command,
-                        f"Keep single pressing the button: ({frequency} MHz)",
+                    await asyncio.wait_for(
+                        self._run_io(client.cancel_sweep_frequency), RF_CANCEL_TIMEOUT
                     )
+                except Exception as err:  # pylint: disable=broad-exception-caught
+                    _LOG.debug("[%s] Could not cancel the RF sweep: %s", self.log_id, err)
+
+    async def _learning_session(
+        self, client: Any, device: str, command: str, interval: float
+    ) -> None:
+        """Wait for the learned IR code and save it (BL-12).
+
+        IR learning is not cancelled on the device: python-broadlink 0.19.0 has no
+        cancel for it on an RM4 mini, and the device leaves learning mode by itself.
+        """
+        try:
+            await self._capture_code(client, device, command, interval)
+        except TimeoutError:
+            self.emit(device, command, "Timeout", include_source_list=True)
+        except asyncio.CancelledError:
+            self.emit(device, command, "Cancelled")
+            raise
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOG.error("[%s] Error learning IR %s:%s: %s", self.log_id, device, command, err)
+            self.emit(device, command, "Error")
+
+    def _session_alive(self, client: Any) -> bool:
+        """Return whether a learning session's client is still the device's (BL-12)."""
+        return self.is_connected and self._client is client
+
+    async def _capture_code(
+        self, client: Any, device: str, command: str, interval: float
+    ) -> None:
+        """Poll for the code until LEARNING_TIMEOUT; save it (raises TimeoutError)."""
+        async with asyncio.timeout(LEARNING_TIMEOUT.total_seconds()):
+            while True:
+                await asyncio.sleep(interval)
+                if not self._session_alive(client):
+                    self.emit(device, command, "Cancelled")
+                    return
+                try:
+                    code = await self._run_io(client.check_data)
+                except (ReadError, StorageError):
                     continue
-                _LOG.debug("RF code learned: %s", code)
-                self.emit(device, command, "RF Code learned")
-                b64_code = b64encode(code).decode("utf8")
+                if not code:
+                    continue
                 status = self._config_manager.append_code(
                     self.identifier,
                     device.lower(),
                     command.lower(),
-                    b64_code,
+                    b64encode(code).decode("utf8"),
                 )
-
                 self.reload_sources()
                 self.emit(device, command, status, include_source_list=True)
-                return StatusCodes.OK
-
-            self.emit(device, command, "Timeout", include_source_list=True)
-            return StatusCodes.TIMEOUT
-
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOG.error("[%s] Error learning command %s: %s", self.log_id, input, err)
-            return StatusCodes.SERVER_ERROR
+                return
 
     async def remove_command(self, input: str) -> StatusCodes:
         """Remove a command."""
         command = ""
         device = input
         if ":" in input:
-            device, command = input.split(":")
+            parts = input.split(":")
+            if len(parts) != 2:  # BL-10: refused instead of raising
+                return StatusCodes.BAD_REQUEST
+            device, command = parts
         status = self._config_manager.remove_code(
             self.identifier, device.lower(), command.lower()
         )

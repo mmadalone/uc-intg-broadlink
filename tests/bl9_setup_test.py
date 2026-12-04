@@ -213,6 +213,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from collections import Counter
 from typing import NamedTuple
@@ -336,6 +337,7 @@ class FakeBroadlink:
         self.host = (ip_address, 80)
         self.name = "RM4 mini"
         self.type = "RM4MINI"
+        self.timeout = 10
 
     def __str__(self) -> str:
         """Return the device as python-broadlink shows it (setup.py logs it).
@@ -352,6 +354,23 @@ class FakeBroadlink:
     def hello(self):
         """Answer a hello."""
         return True
+
+    def check_sensors(self):
+        """Read the sensor cable (BL-12): SENSORS[0], or raise it if it is an error."""
+        answer = SENSORS[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer == "hangs":
+            time.sleep(5)
+            return dict(CABLE)
+        return dict(answer)
+
+
+# BL-12: what the Broadlink's sensor read answers. By default 0/0, as an RM4 mini
+# without the cable does: no sensors, as every case before BL-12 expects.
+NO_CABLE = {"temperature": 0.0, "humidity": 0.0}
+CABLE = {"temperature": 21.5, "humidity": 40.0}
+SENSORS: list = [NO_CABLE]
 
 
 # Where the Broadlink is. None: it answers at IP and at NEW_IP, whichever a case looks
@@ -873,6 +892,7 @@ class Flow:
         FAIL_AFTER_DELETE[0] = False
         FAIL_ADD_DEVICE[0] = False
         BROADLINK_AT[0] = None
+        SENSORS[0] = NO_CABLE
         self.folder = tempfile.mkdtemp(prefix="bl9-setup-")
         FOLDERS.append(self.folder)
         if saved is not None:
@@ -1454,6 +1474,11 @@ def saved_entry(**changes) -> dict:
     }
     entry.update(changes)
     return entry
+
+
+def backup_of(entry: dict) -> dict:
+    """Return ``entry`` as the framework's backup shows it: every field, defaults too."""
+    return dataclasses.asdict(BroadlinkConfig(**entry))
 
 
 def describe(device: BroadlinkConfig | None) -> str:
@@ -2426,10 +2451,10 @@ async def case_k_backup():
         "K5 Configure -> Backup: the page has the configuration with the saved key, and "
         "no line of the driver's log shows the key",
         f"page {page_name(page)!r}; the backup is the saved configuration "
-        f"{entries == [saved_entry(**BL9_SAVED)]}; then {type(done).__name__}; "
+        f"{entries == [backup_of(saved_entry(**BL9_SAVED))]}; then {type(done).__name__}; "
         + secrets_line(logged, written, pins, keys),
         page_name(page) == "Configuration Backup"
-        and entries == [saved_entry(**BL9_SAVED)]
+        and entries == [backup_of(saved_entry(**BL9_SAVED))]
         and isinstance(done, SetupComplete)
         and LOGS.ready()
         and bool(logged)
@@ -3836,6 +3861,104 @@ async def case_x():
             await stop_driver(driver, before)
 
 
+async def case_y():
+    """Check Y: BL-12's sensor detection on Add and Update.
+
+    Setup reads the sensors once: a value of exactly 0 is no sensor (an RM4 mini
+    without the cable answers 0/0). On Update a read that fails keeps the saved list (a
+    sensor that vanished would make the framework re-create every entity at each wake);
+    only an answer changes it. Configure (BL-11) leaves it alone.
+    """
+    added = {}
+    for name, answer in (
+        ("cable", CABLE),
+        ("no cable", NO_CABLE),
+        ("humidity only", {"temperature": 0.0, "humidity": 45.0}),
+        ("read fails", OSError(5, "Input/output error")),
+    ):
+        flow = Flow(saved=None)
+        SENSORS[0] = answer
+        await flow.open_page("add")
+        await flow.answer(ADDRESS_A, PIN)
+        saved = flow.saved()
+        added[name] = None if saved is None else saved.supported_measurements
+    report(
+        "Y1 Add: the cable gives both measurements, no cable (0/0) none, a 0 humidity "
+        "or temperature only the other, a failed read none",
+        f"{added}",
+        added
+        == {
+            "cable": ["humidity", "temperature"],
+            "no cable": [],
+            "humidity only": ["humidity"],
+            "read fails": [],
+        },
+    )
+
+    updated = {}
+    for name, answer in (
+        ("read fails", NetworkTimeoutError(-4000, "Network timeout", "No response")),
+        ("no cable", NO_CABLE),
+        ("temperature only", {"temperature": 22.0, "humidity": 0.0}),
+    ):
+        flow = Flow(saved=[saved_entry(supported_measurements=["humidity", "temperature"])])
+        SENSORS[0] = answer
+        await flow.open_page("update")
+        await flow.answer(ADDRESS_A, "")
+        saved = flow.saved()
+        updated[name] = None if saved is None else saved.supported_measurements
+    report(
+        "Y2 Update of a Broadlink saved with both: a failed read keeps both; an answer "
+        "of 0/0 clears them; a 0 humidity keeps only the temperature",
+        f"{updated}",
+        updated
+        == {
+            "read fails": ["humidity", "temperature"],
+            "no cable": [],
+            "temperature only": ["temperature"],
+        },
+    )
+
+    flow = Flow(saved=None)
+    SENSORS[0] = "hangs"
+    start = time.monotonic()
+    await flow.open_page("add")
+    took = time.monotonic() - start
+    added_list = None if flow.pending() is None else flow.pending().supported_measurements
+    flow = Flow(saved=[saved_entry(supported_measurements=["humidity", "temperature"])])
+    SENSORS[0] = "hangs"  # Flow() put the default back
+    await flow.open_page("update")
+    await flow.answer(ADDRESS_A, "")
+    kept = flow.saved().supported_measurements
+    report(
+        "Y4 a sensor read that hangs is given up after the 3 s cap: Add goes on with "
+        "none, Update keeps the saved list",
+        f"Add page after {took:.1f} s, measurements {added_list}; Update {kept}",
+        2.5 <= took <= 4.5
+        and added_list == []
+        and kept == ["humidity", "temperature"],
+    )
+
+    flow = Flow(saved=[saved_entry(supported_measurements=["temperature"])])
+    SENSORS[0] = CABLE
+    first = await flow.send()
+    await flow.send({"choice": MAC, "action": "configure"})
+    done = await flow.send({"wake_wait_sec": "5"})
+    configured = flow.saved()
+    old = Flow(saved=[saved_entry()]).saved()
+    report(
+        "Y3 Configure (BL-11) leaves the measurements alone; a configuration saved "
+        "before BL-12 (no such field) loads with none",
+        f"Configure {type(done).__name__}, saved {configured.supported_measurements}, "
+        f"wake {configured.wake_wait_sec}; first page {page_name(first)!r}; an older "
+        f"configuration: {old.supported_measurements}",
+        isinstance(done, SetupComplete)
+        and configured.supported_measurements == ["temperature"]
+        and is_seconds(configured.wake_wait_sec, 5.0)
+        and old.supported_measurements == [],
+    )
+
+
 def is_discovered_page(page) -> bool:
     """Return whether ``page`` is the framework's "Discovered Devices" page."""
     return isinstance(page, RequestUserInput) and page.title == {
@@ -4525,6 +4648,7 @@ async def main():
             case_r_resubscribe,
             case_v,
             case_x,
+            case_y,
             case_s,  # after every case that sends a page: it checks them all
             case_p,  # last: it checks what the others logged
         ):

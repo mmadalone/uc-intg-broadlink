@@ -197,6 +197,11 @@ class BroadlinkIREmitter(IREmitterEntity):
 
         repeat = max(1, self._get_int_param("repeat", params, 1))
 
+        # BL-12: while a learning session runs, sends are refused at once (409), before
+        # the reconnect and the Remote's conversion that a send_ir starts with.
+        if cmd_id != "stop_ir" and self._device.learning_active:
+            return StatusCodes.CONFLICT
+
         if cmd_id == "send_ir":
             code_param = params.get("code") if params else None
             if code_param:
@@ -221,6 +226,8 @@ class BroadlinkIREmitter(IREmitterEntity):
                         success = False
                     else:
                         res = await self._device.send_command(code=command_or_status)
+                        if res == StatusCodes.CONFLICT:
+                            return res  # BL-12: not turned into 400
                         if res != StatusCodes.OK:
                             success = False
             if success:

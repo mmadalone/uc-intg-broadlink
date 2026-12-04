@@ -287,6 +287,9 @@ class BroadlinkDriver(BaseIntegrationDriver):
     def clear_devices(self) -> None:
         """Remove every device, and stop their retrying connects (BL-9)."""
         self._cancel_connect_tasks()
+        self._for_each_device(  # BL-12
+            "stop its background tasks", lambda device: device.stop_background_tasks()
+        )
         super().clear_devices()
 
     def _for_each_device(self, what: str, action) -> None:
@@ -329,6 +332,11 @@ class BroadlinkDriver(BaseIntegrationDriver):
         self._connect_task_device.pop(device_id, None)
         if task is not None:
             task.cancel()
+        # BL-12: the framework disconnects the device in a task, and only if it has a
+        # client; stop its sensor poll and learning session now.
+        device = self._device_instances.get(device_id)
+        if device is not None:
+            device.stop_background_tasks()
         super().remove_device(device_id)
 
     def _connect_task_done(self, task: asyncio.Task) -> None:

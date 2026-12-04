@@ -13,6 +13,7 @@ from typing import Any
 import broadlink
 from broadlink.exceptions import NetworkTimeoutError
 from config_manager import BroadlinkConfig
+from measurements import detect_measurements, read_quickly
 from ucapi import (
     AbortDriverSetup,
     DriverSetupRequest,
@@ -53,6 +54,10 @@ PIN_FIELD = "password"
 # Broadlink and saves it in place, as in UC's own Denon, Android TV and Apple TV
 # integrations (same id and label).
 CONFIGURE_ACTION = {"id": "configure", "label": {"en": "Configure selected device"}}
+# BL-12: one sensor read at setup: python-broadlink's own timeout for it, and a cap on
+# the whole call.
+SETUP_SENSOR_TIMEOUT = 2.0
+SETUP_SENSOR_CAP = 3.0
 # BL-11: the framework pauses 1 s before answering an action (a workaround for the web
 # configurator missing a quick first answer) and before SetupComplete; so does this.
 CONFIGURE_PAUSE_SEC = 1.0
@@ -561,6 +566,27 @@ class BroadlinkSetupFlow(BaseSetupFlow[BroadlinkConfig]):
 
         return None
 
+    @staticmethod
+    async def _detect_measurements(device: Any, name: str) -> list[str] | None:
+        """Read the sensors once; return the measurements found, None if no answer.
+
+        BL-12: an answer of 0 for a value means no sensor for it (no cable). Devices
+        without sensors (no ``check_sensors``) have none.
+        """
+        if not callable(getattr(device, "check_sensors", None)):
+            return []
+        try:
+            readings = await asyncio.wait_for(
+                asyncio.to_thread(read_quickly, device, SETUP_SENSOR_TIMEOUT),
+                SETUP_SENSOR_CAP,
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            _LOG.info("No sensor reading from %s: %s", name, err)
+            return None
+        found = detect_measurements(readings)
+        _LOG.info("Sensors found on %s: %s", name, ", ".join(found) or "none")
+        return found
+
     def _stored_config(self, identifier: str | None) -> BroadlinkConfig | None:
         """Return the saved configuration of the Broadlink being updated, or None (BL-9).
 
@@ -660,6 +686,18 @@ class BroadlinkSetupFlow(BaseSetupFlow[BroadlinkConfig]):
                 config.data = stored.data if isinstance(stored.data, dict) else {}
                 config.remote_address = stored.remote_address
                 config.wake_wait_sec = stored.wake_wait_sec
+
+            # BL-12: which sensors the Broadlink has (the temperature/humidity cable).
+            # A read that fails keeps what an Update had saved: a sensor that vanished
+            # from the list would make the framework re-create every entity at each
+            # wake (the Remote keeps subscribing to it). Only an answer changes it.
+            found = await self._detect_measurements(device, device_name)
+            if found is not None:
+                config.supported_measurements = found
+            elif stored is not None:
+                config.supported_measurements = list(
+                    getattr(stored, "supported_measurements", None) or []
+                )
 
             # Clear device reference before returning to avoid any cleanup issues
             device = None

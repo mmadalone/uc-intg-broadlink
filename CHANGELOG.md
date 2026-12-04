@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+Temperature and humidity from the Broadlink's sensor cable, IR learning that no longer holds up other buttons, and malformed commands answered instead of failing (BL-12, BL-10). Taken from upstream v1.4.0's ideas, kept on this fork's Broadlink library and its wake/reconnect fixes. Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).
+
+### Added
+- **Temperature and humidity sensor entities** for a Broadlink RM4 with Broadlink's sensor cable. Run Update once (web configurator: Integrations → Broadlink → Start setup → Start integration setup → Update information for selected device; the PIN may stay empty): setup reads the cable and adds "<name> Temperature" (°C) and "<name> Humidity" (%) to the integration's entities; add them on the Remote like any other entity. Without the cable (it then reads 0) nothing is added.
+  - The readings refresh while the Remote is awake: a few seconds after a wake when no button is pressed, otherwise 10 to 40 seconds after the last press, then every 5 minutes. Never during the first seconds after a wake, and never within 10 seconds of a button press.
+  - While the Remote sleeps the sensors show unavailable, like the Broadlink's other entities; after a wake the last readings are back as soon as the Broadlink reconnects. A sensor also shows unavailable after two failed readings in a row, until a reading works again.
+
+### Changed
+- **Learning a code (`LEARN:IR:…`, `LEARN:RF:…`) no longer holds up other buttons.** Before, every button pressed during a learning session (up to 30 seconds for IR, about a minute for RF without a frequency) waited behind it and was sent late, after the session. Now the session runs on its own: the LEARN button answers at once, and its result (learned, timeout, cancelled, error) shows on the media player, as its prompts already did.
+- **While a learning session runs, buttons that send a code through that Broadlink get an error at once** ("conflict", 409) and nothing is sent; a second LEARN too. Sending any code would end the learning on the Broadlink.
+- A learning session ends with "Cancelled" when the Remote goes to standby or the Broadlink disconnects.
+- `LEARN:RF` on a Broadlink without RF (an RM4 mini) gets "bad request" instead of an error during the session.
+
+### Fixed
+- **Malformed commands are answered "bad request" (400) instead of failing with an internal error (BL-10):** a send without `:` (`TV`), with too many (`TV:POWER:X`), or `LEARN`, `REMOVE`, `SEND` without their parts. `LEARN` now refuses an empty device or command name (`LEARN:IR:TV:`).
+
+### Known limitations
+- A button pressed while a sensor reading is under way waits for it: at most about 1 second. If the Broadlink has stopped answering (unplugged), a reading waits that whole second; after two unanswered readings in a row the integration stops reading until the Broadlink reconnects or a button press reaches it again.
+- IR learning is not cancelled on the Broadlink itself (the library has no cancel for it on an RM4 mini); the Broadlink leaves learning mode by itself, after 25 to 40 seconds on an RM4 Pro (the broadlink-async library's measurements).
+- **Learning works only from the remote entity's "Send command".** A button set up with "Command sequence" sends stored codes only, so `LEARN:…` there gets "bad request".
+- **If Update finds no sensors although the cable is fitted,** unplug the Broadlink, plug it back in, then run Update again. An RM4 mini whose cable worked in Broadlink's app answered 0 until it was restarted. Home Assistant and the upstream integration send the same request, so they would read the same 0 and show no sensor.
+
+### Tested on a Remote 3 so far
+- **Test build madalone.7 (firmware 2.13.1), 2026-12-04:** Update found both sensors (after the RM4 mini was restarted, see above), and the Remote received 22.6 °C and 56.9 %. `LEARN:IR` answered at once and learned a code; a button pressed during a session got the error at once and nothing was sent; a session with nothing to learn ended with "Timeout" after 30 seconds; the learned code was sent and the device reacted.
+
+---
+
 ## v1.3.0-madalone.6 - 2026-11-28
 
 A shortcut to the integration's settings (BL-11). Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).

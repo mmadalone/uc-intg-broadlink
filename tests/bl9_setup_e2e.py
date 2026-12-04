@@ -90,7 +90,11 @@ stand-in driver set up, with a configuration file written for the path):
   it never cleared); then the Broadlink at a new address: listed once, and saved there;
 - P11 (BL-11): "Configure selected device": the first page opens on it, its settings
   page saves the wait in place with no search and no key request, presses work before
-  and right after it, and Update and Configure each show what the other saved.
+  and right after it, and Update and Configure each show what the other saved;
+- P12 (BL-12): an Update reads the sensor cable and saves both measurements; the core
+  accepts the two sensor entities and gets their readings; a LEARN:IR through the core is
+  answered at once, a press made during the session is answered 409 at once and not sent,
+  and the learned code is saved.
 
 Usage, from the repository root, with <out> an empty folder outside the repository and
 <image> the test image (Python 3.11 with requirements.txt installed). One path, P2:
@@ -107,7 +111,7 @@ Usage, from the repository root, with <out> an empty folder outside the reposito
 the folders as Windows paths: "$(pwd -W)", "$(cygpath -w <out>)".) The first argument,
 /w here, is the tree to test: a folder with driver.json and intg-broadlink/; the test
 file may come from another folder. No port is published and the simulator has no
-network; the client shares its loopback. Run every path, P0 to P11, each with a new
+network; the client shares its loopback. Run every path, P0 to P12, each with a new
 simulator, on the core of the firmware the Remote runs and on the newest one, and
 again for each new firmware: the page rules are the core's, and it can change them.
 
@@ -267,7 +271,7 @@ def run_driver(tree: str) -> None:
     import setup as tree_setup
     import ucapi.api as ucapi_api
     import unfurled
-    from broadlink.exceptions import NetworkTimeoutError
+    from broadlink.exceptions import NetworkTimeoutError, ReadError
 
     def tap(kind: str, **fields) -> None:
         """Append one record to the tap file (one write, also from a worker thread)."""
@@ -301,6 +305,7 @@ def run_driver(tree: str) -> None:
             self.name = spec.get("name", "")
             self.type = spec.get("type", "RM4MINI")
             self.timeout = 10
+            self.polls = 0  # BL-12: check_data calls since enter_learning
 
         def __str__(self) -> str:
             mac = ":".join(f"{byte:02X}" for byte in self.mac)
@@ -328,6 +333,33 @@ def run_driver(tree: str) -> None:
         def send_data(self, data) -> None:
             self._there()
             tap("edge", edge="broadlink.send_data", ip=self.host[0], size=len(data))
+
+        def _spec(self) -> dict:
+            for spec in on_network()["broadlinks"]:
+                if spec["ip"] == self.host[0]:
+                    return spec
+            raise no_answer()
+
+        def check_sensors(self) -> dict:
+            """BL-12: the cable's readings (the scene's "sensors"; none: 0/0)."""
+            spec = self._spec()
+            tap("edge", edge="broadlink.check_sensors", ip=self.host[0])
+            return dict(spec.get("sensors") or {"temperature": 0.0, "humidity": 0.0})
+
+        def enter_learning(self) -> None:
+            """BL-12: start IR learning."""
+            self._spec()
+            self.polls = 0
+            tap("edge", edge="broadlink.enter_learning", ip=self.host[0])
+
+        def check_data(self) -> bytes:
+            """BL-12: the learned code after the scene's "learn_after" polls."""
+            spec = self._spec()
+            self.polls += 1
+            if self.polls < spec.get("learn_after", 3):
+                raise ReadError(-5, "The device storage is empty")
+            tap("edge", edge="broadlink.check_data", ip=self.host[0])
+            return bytes.fromhex("2600040001020304")
 
     def fake_discover(timeout=10, **_kwargs):
         """Return the Broadlinks on the network, after listening a moment."""
@@ -1800,7 +1832,8 @@ def p6(run: Run) -> None:
         backup = None
     run.check(
         f"page {len(run.pages)}: the backup is the saved configuration",
-        backup == run.saved() == [entry()],
+        backup == [dict(entry(), supported_measurements=[])]  # BL-12's field
+        and run.saved() == [entry()],
         f"{len(text_of(page, 'backup_data'))} characters",
     )
     run.need_end(run.answer(fill(page), "Next on the backup"), "Backup")
@@ -2191,6 +2224,119 @@ def p11(run: Run) -> None:
     run.check_saved("after Configure's Cancel", data=CODES, wake_wait_sec=3.0)
 
 
+def entity_command(run: Run, entity: str, cmd_id: str, params: dict) -> dict:
+    """Send an entity command through the core's REST API; return what happened."""
+    mark = run.mark()
+    started = time.monotonic()  # the VM's wall clock jumps
+    status, body = run.rest(
+        "PUT",
+        f"/entities/{entity}/command",
+        {"cmd_id": cmd_id, "params": params},
+        timeout=40,
+    )
+    took = time.monotonic() - started
+    time.sleep(0.15)
+    commands = run.from_core("entity_command", mark)
+    code = None
+    if commands:
+        wanted = commands[-1]["payload"].get("id")
+        for record in run.tap[mark:]:
+            payload = record.get("payload") or {}
+            if record["kind"] == "to_core" and payload.get("req_id") == wanted:
+                code = payload.get("code")
+    sends = len(run.edges("broadlink.send_data", mark))
+    run.say(
+        f"{run.path} {cmd_id} {params}: HTTP {status} after {took:.2f} s, the driver "
+        f"answered {code}, IR sends {sends}"
+    )
+    return {"status": status, "body": body, "took": took, "code": code, "sends": sends}
+
+
+def p12(run: Run) -> None:
+    """P12: BL-12: sensors detected on Update and shown by the core; learning."""
+    run.set_scene(
+        scene(
+            broadlinks=[
+                {
+                    "mac": MAC,
+                    "ip": IP,
+                    "name": "",
+                    "type": "RM4MINI",
+                    "sensors": {"temperature": 21.5, "humidity": 40.0},
+                    "learn_after": 4,
+                }
+            ]
+        )
+    )
+    run.seed([entry(wake_wait_sec=0.0)])
+    page = run.to_last_page()
+    run.need_end(run.answer(fill(page), "the PIN left empty"), "Update")
+    run.check_saved(
+        "the Update read the cable",
+        supported_measurements=["humidity", "temperature"],
+        remote_api_key=SAVED_KEY,
+        data=CODES,
+    )
+    run.end("Done")
+    mark = run.mark()
+    emitter = run.configure_entities()
+    status, entities = run.rest(
+        "GET", f"/intg/instances/{run.intg}/entities?filter=ALL"
+    )
+    ids = sorted(item["entity_id"] for item in entities) if status == 200 else []
+    sensors = [item for item in ids if item.startswith("sensor.")]
+    run.check(
+        "the core lists the two sensor entities",
+        sensors == [f"sensor.{MAC}.humidity", f"sensor.{MAC}.temperature"],
+        f"{ids}",
+    )
+    reading = run.wait_tap(
+        lambda r: r["kind"] == "to_core"
+        and (r.get("payload") or {}).get("msg") == "entity_change"
+        and ((r["payload"].get("msg_data") or {}).get("entity_id") or "").endswith(
+            ".temperature"
+        )
+        and ((r["payload"]["msg_data"].get("attributes") or {}).get("value") == 21.5),
+        mark,
+        20,
+    )
+    run.check(
+        "the temperature reading reaches the core (21.5 °C)",
+        reading is not None,
+        f"{(reading or {}).get('payload')}",
+    )
+    remote_id = f"{run.intg}.remote.{MAC}"
+    learn = entity_command(
+        run, remote_id, "send_cmd", {"command": "LEARN:IR:tv:mute"}
+    )
+    time.sleep(0.3)
+    press = run.press(emitter, "during the learning session")
+    run.check(
+        "LEARN:IR through the core: answered 200 at once (the session runs on)",
+        learn["status"] == 200 and learn["code"] == 200 and learn["took"] < 2.0,
+        f"HTTP {learn['status']}, driver {learn['code']}, {learn['took']:.2f} s",
+    )
+    run.check(
+        "a press during the session: the driver answers 409 at once, nothing is sent",
+        press.code == 409 and press.took < 2.0 and press.sends == 0,
+        press.describe(),
+    )
+    deadline = time.monotonic() + 10  # the fake hands the code over at its 4th poll
+    learned = None
+    while learned is None and time.monotonic() < deadline:
+        time.sleep(0.25)
+        saved = run.saved_entry()
+        learned = (saved.get("data") or {}).get("tv", {}).get("mute")
+    time.sleep(0.3)  # the session's last step after the save
+    run.check(
+        "the learned code is saved under tv:mute",
+        learned is not None,
+        f"data {saved.get('data')}",
+    )
+    after = run.press(emitter, "after the session")
+    run.check("a press after the session is sent", after.works, after.describe())
+
+
 PATHS = {
     "P0": p0,
     "P1": p1,
@@ -2204,6 +2350,7 @@ PATHS = {
     "P9": p9,
     "P10": p10,
     "P11": p11,
+    "P12": p12,
 }
 
 

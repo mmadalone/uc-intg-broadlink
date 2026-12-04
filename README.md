@@ -63,6 +63,7 @@ Let's start by learning a new command.
     2. Once clicked, the media player you placed on the screen will walk you through the learning process. (Must be done on device)
     3. Specifically for RF, you can optionally include the frequency at the end of the command and skip the frequency scanning process. `LEARN:RF:FAN:ON:332.0`
 4. Once learned, the included media player entity will update its `source list` with your new command.
+5. (madalone fork) Use the remote entity's `Send Command`, not `Command sequence`: a sequence only sends stored codes. The `LEARN` button answers at once; the media player shows the result. While a session runs (up to 30 s for IR, about a minute for RF without a frequency), buttons that send a code through that Broadlink get an error and nothing is sent.
 
 https://github.com/user-attachments/assets/aa6e8d70-9d75-4ca8-8861-e6242c4c4fb9
 
@@ -87,6 +88,10 @@ Command cleanup follows a similiar pattern to learning.
   2.1. `MODE`:`DEVICE`:`COMMAND`  e.g. `DELETE:FAN:ON` or `REMOVE:RECEIVER`
     2.1.1 `COMMAND` is optional. If not supplied, the entire `DEVICE` will be removed
   2.2. Notice the multiple examples. You can use the `DELETE` or `REMOVE` keyword and you can remove individual commands or entire devices
+
+## Sensors (madalone fork)
+
+A Broadlink RM4 with Broadlink's temperature/humidity cable gets two sensor entities, temperature (°C) and humidity (%). They are found when the Broadlink is added or updated in the integration's setup; for a Broadlink set up earlier, run `Update information for selected device` once. If no sensors are found although the cable is fitted, unplug the Broadlink, plug it back in and run the Update again.
 
 ## Network
 
