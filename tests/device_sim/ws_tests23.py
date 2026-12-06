@@ -11,6 +11,8 @@ press): each press during the outage must get an error within 2 s, nothing may
 be sent later, and a press afterwards must work.
 Test 3 (unplug, press, plug back, press): the press while unplugged must get an error
 and never be sent later; after plugging back in, a press must work.
+
+:copyright: (c) 2026 by madalone.
 """
 
 import asyncio
@@ -37,7 +39,14 @@ def ts():
 
 def _sockaddr(address: str) -> bytes:
     """Return an ifreq with ``address`` for the loopback alias."""
-    return struct.pack("16sH2s4s8s", ALIAS, socket.AF_INET, bytes(2), socket.inet_aton(address), bytes(8))
+    return struct.pack(
+        "16sH2s4s8s",
+        ALIAS,
+        socket.AF_INET,
+        bytes(2),
+        socket.inet_aton(address),
+        bytes(8),
+    )
 
 
 def net(up: bool):
@@ -49,7 +58,9 @@ def net(up: bool):
             fcntl.ioctl(s, 0x8916, sin(ADDR))  # SIOCSIFADDR
             fcntl.ioctl(s, 0x891C, sin("255.255.255.255"))  # SIOCSIFNETMASK
         else:
-            fcntl.ioctl(s, 0x8914, struct.pack("16sH22s", ALIAS, 0, bytes(22)))  # SIOCSIFFLAGS: down
+            fcntl.ioctl(
+                s, 0x8914, struct.pack("16sH22s", ALIAS, 0, bytes(22))
+            )  # SIOCSIFFLAGS: down
     finally:
         s.close()
     print(ts(), "CLIENT Remote Wi-Fi", "UP" if up else "DOWN (blocked)", flush=True)
@@ -94,10 +105,21 @@ async def main():
                 m = json.loads(raw)
                 if m.get("kind") == "resp" and m.get("req_id") in pending:
                     pending.pop(m["req_id"]).set_result(m)
-                elif m.get("kind") == "req" and m.get("msg") == "get_supported_entity_types":
-                    await ws.send(json.dumps({"kind": "resp", "req_id": m["id"], "code": 200,
-                                              "msg": "supported_entity_types",
-                                              "msg_data": ["ir_emitter", "media_player", "remote"]}))
+                elif (
+                    m.get("kind") == "req"
+                    and m.get("msg") == "get_supported_entity_types"
+                ):
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "kind": "resp",
+                                "req_id": m["id"],
+                                "code": 200,
+                                "msg": "supported_entity_types",
+                                "msg_data": ["ir_emitter", "media_player", "remote"],
+                            }
+                        )
+                    )
 
         rt = asyncio.create_task(reader())
 
@@ -119,23 +141,45 @@ async def main():
         r, _ = await req("get_available_entities")
         ents = r.get("msg_data", {}).get("available_entities", [])
         await req("subscribe_events", {"entity_ids": [e["entity_id"] for e in ents]})
-        print(ts(), "CLIENT entities", [(e["entity_id"], e["entity_type"]) for e in ents], flush=True)
+        print(
+            ts(),
+            "CLIENT entities",
+            [(e["entity_id"], e["entity_type"]) for e in ents],
+            flush=True,
+        )
         ir = [e["entity_id"] for e in ents if e["entity_type"] == "ir_emitter"][0]
 
         async def press(label):
             before = ir_sends()
-            r, dt = await req("entity_command", {"entity_type": "ir_emitter", "entity_id": ir,
-                                                 "cmd_id": "send_ir",
-                                                 "params": {"code": PRONTO, "format": "PRONTO",
-                                                            "port_id": "main"}})
+            r, dt = await req(
+                "entity_command",
+                {
+                    "entity_type": "ir_emitter",
+                    "entity_id": ir,
+                    "cmd_id": "send_ir",
+                    "params": {"code": PRONTO, "format": "PRONTO", "port_id": "main"},
+                },
+            )
             sent = ir_sends() - before
-            print(ts(), f"CLIENT press {label}: answered {r.get('code')} after {dt:.2f} s; IR sends {sent}", flush=True)
+            print(
+                ts(),
+                f"CLIENT press {label}: answered {r.get('code')} after {dt:.2f} s; IR sends {sent}",
+                flush=True,
+            )
             return r.get("code"), dt, sent
 
-        print(ts(), "CLIENT the Remote is awake; waiting 10 s (past the wake wait)", flush=True)
+        print(
+            ts(),
+            "CLIENT the Remote is awake; waiting 10 s (past the wake wait)",
+            flush=True,
+        )
         await asyncio.sleep(10)
         code, dt, sent = await press("P0 awake, Wi-Fi up")
-        check("P0 a press while all is well is sent", code == 200 and sent == 1, f"{code}, {dt:.2f} s, {sent} sent")
+        check(
+            "P0 a press while all is well is sent",
+            code == 200 and sent == 1,
+            f"{code}, {dt:.2f} s, {sent} sent",
+        )
 
         # ---------------- test 2: the Remote's Wi-Fi blocked for 15 s ----------------
         print(ts(), "CLIENT ===== TEST 2: Wi-Fi outage while awake =====", flush=True)
@@ -145,15 +189,26 @@ async def main():
         for n in range(4):
             await asyncio.sleep(max(0.0, n * 3.0 - (time.monotonic() - t0)))
             code, dt, sent = await press(f"T2.{n + 1} during the outage")
-            check(f"T2.{n + 1} an error, within 2 s, nothing sent", code in (503, 500, 404) and code != 200
-                  and dt <= 2.0 and sent == 0, f"{code} after {dt:.2f} s, {sent} sent")
+            check(
+                f"T2.{n + 1} an error, within 2 s, nothing sent",
+                code in (503, 500, 404) and code != 200 and dt <= 2.0 and sent == 0,
+                f"{code} after {dt:.2f} s, {sent} sent",
+            )
         await asyncio.sleep(max(0.0, 15.0 - (time.monotonic() - t0)))
         net(True)
         await asyncio.sleep(8)
         late = ir_sends() - base
-        check("T2.5 nothing sent late after the Wi-Fi came back", late == 0, f"{late} IR sends in the 8 s after")
+        check(
+            "T2.5 nothing sent late after the Wi-Fi came back",
+            late == 0,
+            f"{late} IR sends in the 8 s after",
+        )
         code, dt, sent = await press("T2.6 after the Wi-Fi is back")
-        check("T2.6 a press afterwards works", code == 200 and sent == 1, f"{code} after {dt:.2f} s, {sent} sent")
+        check(
+            "T2.6 a press afterwards works",
+            code == 200 and sent == 1,
+            f"{code} after {dt:.2f} s, {sent} sent",
+        )
 
         # ---------------- test 3: the Broadlink unplugged, then plugged back in ----------------
         print(ts(), "CLIENT ===== TEST 3: Broadlink unplugged =====", flush=True)
@@ -161,19 +216,39 @@ async def main():
         unplug()
         base = ir_sends()
         code, dt, sent = await press("T3.1 Broadlink unplugged")
-        check("T3.1 an error, nothing sent", code != 200 and sent == 0, f"{code} after {dt:.2f} s, {sent} sent")
+        check(
+            "T3.1 an error, nothing sent",
+            code != 200 and sent == 0,
+            f"{code} after {dt:.2f} s, {sent} sent",
+        )
         await asyncio.sleep(3)
         code, dt, sent = await press("T3.2 still unplugged")
-        check("T3.2 an error, nothing sent", code != 200 and sent == 0, f"{code} after {dt:.2f} s, {sent} sent")
+        check(
+            "T3.2 an error, nothing sent",
+            code != 200 and sent == 0,
+            f"{code} after {dt:.2f} s, {sent} sent",
+        )
         await asyncio.sleep(5)
         plug()
         await asyncio.sleep(15)
         late = ir_sends() - base
-        check("T3.3 nothing sent late after plugging it back in", late == 0, f"{late} IR sends in the 15 s after")
+        check(
+            "T3.3 nothing sent late after plugging it back in",
+            late == 0,
+            f"{late} IR sends in the 15 s after",
+        )
         code, dt, sent = await press("T3.4 after plugging it back in")
-        check("T3.4 a press afterwards works", code == 200 and sent == 1, f"{code} after {dt:.2f} s, {sent} sent")
+        check(
+            "T3.4 a press afterwards works",
+            code == 200 and sent == 1,
+            f"{code} after {dt:.2f} s, {sent} sent",
+        )
         code, dt, sent = await press("T3.5 one more")
-        check("T3.5 and the next one too", code == 200 and sent == 1, f"{code} after {dt:.2f} s, {sent} sent")
+        check(
+            "T3.5 and the next one too",
+            code == 200 and sent == 1,
+            f"{code} after {dt:.2f} s, {sent} sent",
+        )
         rt.cancel()
     bad = [n for n, ok in RESULTS if not ok]
     summary = f"== {len(RESULTS) - len(bad)}/{len(RESULTS)} as expected"

@@ -1,4 +1,14 @@
-# Triggered by version tag creation to build a distribution binary, Docker image, and create a release draft
+# Build the Remote's package and publish the release (fork; BL-6, rebuilt by BL-13 for 1.3.0-madalone.8).
+#
+# A pushed v* tag builds the package and publishes the release with its notes from CHANGELOG.md.
+# A manual run builds the package as a workflow artifact only (no release), also when started on a tag.
+#
+# BL-13: since 1.3.0-madalone.8 the package is built with Python 3.14 by tools/build_package.sh on
+# GitHub's ARM64 runner, inside a pinned Debian bookworm image (glibc 2.36): the build machine's
+# C libraries end up in the package, and the runner's own Ubuntu 24.04 has glibc 2.39, above the
+# Remote's. The same script makes the local test builds, so the package tested on a Remote and
+# the released one come from the same environment. Before, this workflow built in UC's
+# r2-pyinstaller 3.11 image under QEMU; UC publishes no such image for Python 3.13 or later.
 name: "Build & Release"
 
 "on":
@@ -6,148 +16,94 @@ name: "Build & Release"
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release (e.g. 0.2.0, without v prefix)"
-        required: true
-        type: string
-        
-env:
-  INTG_NAME: broadlink
-  # Python version to use in the builder image. See https://hub.docker.com/r/unfoldedcircle/r2-pyinstaller for possible versions.
-  PYTHON_VER: 3.11.12-0.3.0
+
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Build Release
-    runs-on: ubuntu-24.04
-    #Save version to env output variable to be able to use it in the following release job as a tag
+    runs-on: ubuntu-24.04-arm
     outputs:
-      version: ${{ steps.get-version-and-id.outputs.VERSION }}
-      driver_id: ${{ steps.get-version-and-id.outputs.DRIVER_ID }}
+      version: ${{ steps.version.outputs.VERSION }}
+      driver_id: ${{ steps.version.outputs.DRIVER_ID }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          # History of 200 should be more than enough to calculate commit count since last release tag
-          fetch-depth: 200
+          persist-credentials: false
 
-      - name: Get version and id
-        #Id needed for env output variable
-        id: get-version-and-id
+      - name: Check the version
+        id: version
         run: |
-          # Extract version from git tag (remove 'v' prefix)
-          VERSION=${GITHUB_REF#refs/tags/v}
-          # Fork (BL-6): the tag names the release asset, so it must match driver.json.
-          DRIVER_VERSION=$(jq .version -r driver.json)
-          if [ "$VERSION" != "$DRIVER_VERSION" ]; then
-            echo "::error::Tag version '$VERSION' does not match driver.json version '$DRIVER_VERSION'"
+          DRIVER_VERSION=$(jq -r .version driver.json)
+          DRIVER_ID=$(jq -r .driver_id driver.json)
+          # Fork (BL-6): a tag names the release asset, so it must equal driver.json's version.
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$DRIVER_VERSION" ]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' does not match driver.json version '$DRIVER_VERSION'"
             exit 1
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "DRIVER_ID=$(jq .driver_id -r driver.json)" >> $GITHUB_ENV
-          # Save to Github output to later use it in Create Release job
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-          echo "DRIVER_ID=$(jq .driver_id -r driver.json)" >> $GITHUB_OUTPUT
-
-      # Fork (BL-6): register QEMU with Docker's maintained action instead of apt-installing
-      # qemu-system-arm and running the unmaintained multiarch/qemu-user-static image. On
-      # 2026-10-22 "apt-get update" hung for 12 minutes on an unreachable Ubuntu mirror
-      # before anything was built; this needs no package mirror at all.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
+          # pyproject.toml carries the same version in PEP 440 form (1.3.0+madalone.8).
+          PYPROJECT_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          if [ "${PYPROJECT_VERSION/+/-}" != "$DRIVER_VERSION" ]; then
+            echo "::error::pyproject.toml version '$PYPROJECT_VERSION' does not match driver.json '$DRIVER_VERSION'"
+            exit 1
+          fi
+          echo "VERSION=$DRIVER_VERSION" >> "$GITHUB_OUTPUT"
+          echo "DRIVER_ID=$DRIVER_ID" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: |
-          echo "Starting pyinstaller build"
-          docker run --rm --name builder \
-            --platform=aarch64 \
-            --user=$(id -u):$(id -g) \
-            -v ${GITHUB_WORKSPACE}:/workspace \
-            docker.io/unfoldedcircle/r2-pyinstaller:${PYTHON_VER} \
-            bash -c \
-            "cd /workspace && \
-              python -m pip install -r requirements.txt && \
-              pyinstaller --clean --onedir --name intg-${DRIVER_ID} --collect-all zeroconf intg-${INTG_NAME}/driver.py"
+        run: bash tools/build_package.sh
 
-      - name: Prepare artifacts
-        shell: bash
-        run: |
-          mkdir -p artifacts/bin
-          mv dist/intg-${{ env.DRIVER_ID }}/* artifacts/bin
-          mv artifacts/bin/intg-${{ env.DRIVER_ID }} artifacts/bin/driver
-          cp driver.json artifacts/
-          echo "ARTIFACT_NAME=uc-intg-${{ env.DRIVER_ID }}-${{ env.VERSION }}-aarch64" >> $GITHUB_ENV
-          
-      - name: Create upload artifact archive
-        shell: bash
-        run: | 
-          tar czvf ${{ env.ARTIFACT_NAME }}.tar.gz -C ${GITHUB_WORKSPACE}/artifacts .
-          ls -lah
-          
-      - uses: actions/upload-artifact@v4
-        id: upload_artifact
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.ARTIFACT_NAME }}.tar.gz
+          name: uc-intg-${{ steps.version.outputs.DRIVER_ID }}-${{ steps.version.outputs.VERSION }}-aarch64
+          path: uc-intg-${{ steps.version.outputs.DRIVER_ID }}-${{ steps.version.outputs.VERSION }}-aarch64.tar.gz
           if-no-files-found: error
-          retention-days: 3
-            
-  # Fork (BL-6): upstream's "docker" job (multi-arch image pushed to ghcr.io under the
-  # repository owner) is removed; this fork only ships the Remote's tar.gz.
+          retention-days: 7
+
+  # Fork (BL-6): upstream's "docker" job (an image pushed to ghcr.io) is not used; this fork
+  # only ships the Remote's tar.gz.
 
   release:
     name: Create Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     needs: [build]
     permissions:
       contents: write
-
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Extract changelog for this version
-        id: changelog
         run: |
           VERSION=${{ needs.build.outputs.version }}
-          # Extract the block between this version's heading and the next heading
+          # The block between this version's heading and the next heading
           NOTES=$(awk "/^## v?${VERSION}/{found=1; next} found && /^## /{exit} found{print}" CHANGELOG.md)
-          # Strip leading/trailing blank lines
           NOTES=$(echo "$NOTES" | sed '/./,$!d' | sed -e :a -e '/^\s*$/{$d;N;ba}')
           if [ -z "$NOTES" ]; then
             NOTES="See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for details."
           fi
-          # Write to file to safely handle multi-line content
           echo "$NOTES" > release_notes.md
           cat release_notes.md
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-
-      - name: Extract build archives from downloaded files
-        run: |
-          ls -R
-          # extract tar.gz build archives from downloaded artifacts
-          # (wrapped in tar from actions/upload-artifact, then extracted into a directory by actions/download-artifact)
-          for D in * 
-            do if [ -d "${D}" ]; then
-              mv $D/* ./
-            fi
-          done;
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dl
 
       - name: Create hash file
         run: |
-          for filename in *.tar.gz; do echo "sha256  `sha256sum $filename`" >> ${{needs.build.outputs.driver_id}}.hash; done;
+          mv dl/*/*.tar.gz .
+          for filename in *.tar.gz; do echo "sha256  `sha256sum $filename`" >> ${{ needs.build.outputs.driver_id }}.hash; done
+          cat ${{ needs.build.outputs.driver_id }}.hash
 
       - name: Create release
-        uses: ncipollo/release-action@v1
-        with:
-          artifacts: "*.tar.gz,${{needs.build.outputs.driver_id}}.hash"
-          draft: false
-          bodyFile: release_notes.md
-          generateReleaseNotes: false
-          artifactErrorsFailBuild: true
-          tag: v${{needs.build.outputs.version}}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file release_notes.md \
+            *.tar.gz ${{ needs.build.outputs.driver_id }}.hash

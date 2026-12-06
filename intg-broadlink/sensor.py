@@ -8,6 +8,7 @@ its first reading, after two failed reads in a row, and while the Broadlink does
 answer. (ucapi-framework also shows every entity of a disconnected device unavailable,
 standby included; the reading comes back as soon as the Broadlink reconnects.)
 
+:copyright: (c) 2026 by madalone.
 :license: Mozilla Public License Version 2.0, see LICENSE for more details.
 """
 
@@ -21,7 +22,9 @@ from ucapi_framework.entities import SensorEntity
 class BroadlinkSensor(SensorEntity):
     """One temperature or humidity reading of a Broadlink."""
 
-    def __init__(self, config_device: BroadlinkConfig, device: Broadlink, measurement: str):
+    def __init__(
+        self, config_device: BroadlinkConfig, device: Broadlink, measurement: str
+    ):
         """Create the entity: a stable id, the native unit."""
         self._device = device
         self._measurement = measurement

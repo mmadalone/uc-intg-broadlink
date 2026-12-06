@@ -8,6 +8,7 @@ This module implements a Remote Two/3 integration driver for Broadlink devices.
 import asyncio
 import logging
 import os
+import platform
 
 import log_redact
 from broadlink_driver import BroadlinkDriver
@@ -40,6 +41,17 @@ async def main():
     # root logger's WARNING and never reach the Remote's log.
     logging.getLogger("ir_emitter").setLevel(level)
     logging.getLogger("sensor").setLevel(level)
+
+    # BL-13: the interpreter and the Remote's C library, so a build's
+    # toolchain shows in the log (the Remote's glibc version is documented nowhere; the
+    # build checks every binary against 2.38).
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (ValueError, OSError):
+        libc = "unknown C library"
+    logging.getLogger("driver").info(
+        "Python %s on %s, %s", platform.python_version(), platform.machine(), libc
+    )
 
     driver = BroadlinkDriver(
         device_class=Broadlink,

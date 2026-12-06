@@ -8,7 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
-uv.lock
+# Fork (BL-13): uv.lock is committed; the build installs exactly what it locks.
 config
 
 # Fork: local PyInstaller build output (see CLAUDE.md "Build")

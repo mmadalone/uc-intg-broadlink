@@ -6,6 +6,8 @@ auth 0x65, RM4 command 0x6A) for the driver to connect and send IR. Binds 0.0.0.
 adds. Logs every packet with a wall-clock stamp.
 
 usage: python3 -I -u fake_rm4.py [mac hex]
+
+:copyright: (c) 2026 by madalone.
 """
 
 import socket
@@ -40,7 +42,9 @@ def reply(req, payload, key):
     p = bytearray(0x38)
     p[0x00:0x08] = bytes.fromhex("5aa5aa555aa5aa55")
     p[0x24:0x26] = DEVTYPE.to_bytes(2, "little")
-    p[0x26:0x28] = (int.from_bytes(req[0x26:0x28], "little") + 0x3E8).to_bytes(2, "little")
+    p[0x26:0x28] = (int.from_bytes(req[0x26:0x28], "little") + 0x3E8).to_bytes(
+        2, "little"
+    )
     p[0x28:0x2A] = req[0x28:0x2A]
     p[0x2A:0x30] = MAC[::-1]
     p[0x30:0x34] = DEV_ID.to_bytes(4, "little")
@@ -65,23 +69,34 @@ def main():
             r[0x34:0x36] = DEVTYPE.to_bytes(2, "little")
             r[0x3A:0x40] = MAC[::-1]
             name = b"Fake RM4 mini"
-            r[0x40:0x40 + len(name)] = name
+            name_end = 0x40 + len(name)
+            r[0x40:name_end] = name
             s.sendto(bytes(r), addr)
             print(ts(), "FAKE hello from", addr, flush=True)
             continue
         ptype = int.from_bytes(data[0x26:0x28], "little")
         if ptype == 0x65:
-            s.sendto(reply(data, DEV_ID.to_bytes(4, "little") + SESSION_KEY, INIT_KEY), addr)
+            s.sendto(
+                reply(data, DEV_ID.to_bytes(4, "little") + SESSION_KEY, INIT_KEY), addr
+            )
             print(ts(), "FAKE auth from", addr, flush=True)
         elif ptype == 0x6A:
             body = aes(SESSION_KEY, data[0x38:], False)
             length, cmd = struct.unpack("<HI", body[:6])
             extra = bytes([22, 5, 40, 3]) if cmd == 0x24 else b""
-            s.sendto(reply(data, struct.pack("<HI", 4 + len(extra), cmd) + extra, SESSION_KEY), addr)
+            s.sendto(
+                reply(
+                    data, struct.pack("<HI", 4 + len(extra), cmd) + extra, SESSION_KEY
+                ),
+                addr,
+            )
             if cmd == 0x2:
                 ir_sends += 1
-            print(ts(), f"FAKE command 0x{cmd:x} ({length - 4} data bytes) from {addr}; IR sends so far {ir_sends}",
-                  flush=True)
+            print(
+                ts(),
+                f"FAKE command 0x{cmd:x} ({length - 4} data bytes) from {addr}; IR sends so far {ir_sends}",
+                flush=True,
+            )
         else:
             print(ts(), "FAKE unknown packet type", hex(ptype), len(data), flush=True)
 

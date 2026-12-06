@@ -4,6 +4,7 @@ Temperature and humidity readings of a Broadlink RM with a sensor cable (BL-12).
 Adapted from upstream v1.4.0's measurements.py (same limits) for python-broadlink 0.19.0,
 whose ``check_sensors()`` is a blocking call: the callers run it off the event loop.
 
+:copyright: (c) 2026 by madalone.
 :license: Mozilla Public License Version 2.0, see LICENSE for more details.
 """
 
