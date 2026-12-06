@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+Built with Python 3.14 instead of 3.11 (BL-13), the first step of the move to upstream's newer base. The integration behaves as in madalone.7. Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).
+
+### Changed
+- **Built with Python 3.14** (was 3.11). Upstream's newer releases and their Broadlink library need Python 3.13 or later, and UC's build image stops at 3.11, so the build moved first, with madalone.7's code. The libraries are the ones madalone.7 shipped, except two that have no Python 3.14 build at those versions: cffi 2.0.0 and zeroconf 0.148.0.
+- The integration's log now starts with one line naming the Python version and the Remote's system library (glibc).
+
+### Tested before release
+- **Test build madalone.8, 2026-12-04 to 2026-12-06** (firmware 2.13.1, then 2.14.0 from the evening of the 4th): two days of normal use, every button press sent, including the presses that woke the Remote; the sensors kept updating. The Broadlink unplugged and the Remote's Wi-Fi dropping while awake were tested in a simulation with the test build, not on the Remote.
+
+---
+
 ## v1.3.0-madalone.7 - 2026-12-04
 
 Temperature and humidity from the Broadlink's sensor cable, IR learning that no longer holds up other buttons, and malformed commands answered instead of failing (BL-12, BL-10). Taken from upstream v1.4.0's ideas, kept on this fork's Broadlink library and its wake/reconnect fixes. Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).

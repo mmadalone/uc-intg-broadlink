@@ -136,7 +136,7 @@ docker run -d \
 
 ### Setup (For Development)
 
-- Requires Python 3.11
+- The fork's builds use Python 3.14 (madalone.8, BL-13); `pyproject.toml` asks for 3.13 or later
 - Install required libraries:  
   (using a [virtual environment](https://docs.python.org/3/library/venv.html) is highly recommended)
 ```shell
