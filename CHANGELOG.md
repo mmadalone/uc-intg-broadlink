@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## Unreleased
+## v1.3.0-madalone.8 - 2026-12-06
 
 Built with Python 3.14 instead of 3.11 (BL-13), the first step of the move to upstream's newer base. The integration behaves as in madalone.7. Details and evidence are in [BROADLINK-PATCHES.md](BROADLINK-PATCHES.md).
 
